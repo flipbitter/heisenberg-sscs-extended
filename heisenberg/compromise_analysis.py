@@ -223,28 +223,6 @@ def parse_cli():
     return p.parse_args()
 
 
-# def _analyze_single(
-#     sbom_csv,
-#     targets,
-#     case_sensitive,
-#     writer,
-#     wrote_header: list[bool],
-#     repo_name: str | None = None,
-# ):
-#     header, rows = run_analyze(sbom_csv, targets, case_sensitive)
-#     if repo_name:
-#         if not wrote_header[0]:
-#             writer.writerow(["repo_name"] + header)
-#             wrote_header[0] = True
-#         for r in rows:
-#             writer.writerow([repo_name] + r)
-#     else:
-#         if not wrote_header[0]:
-#             writer.writerow(header)
-#             wrote_header[0] = True
-#         writer.writerows(rows)
-
-
 def main(args=None):
     args = args or parse_cli()
     targets = _split_csv_list(args.pkg) if args.pkg else _read_list_file(args.file)
