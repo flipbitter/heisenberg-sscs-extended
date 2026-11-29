@@ -96,8 +96,8 @@ def test_main_repo_mode_keeps_preexisting_sbom_dir(monkeypatch, tmp_path, fixtur
 
     monkeypatch.setattr(ca, "run_github_sbom_script", fake_generate)
     out = tmp_path / "out.csv"
-    assert ca.main(_args(repos="svc", pkg="left-pad", output=str(out), sbom_dir=str(mine))) == 0
+    # No fresh SBOM, so nothing was scanned: fail instead of reading the stale file.
+    assert ca.main(_args(repos="svc", pkg="left-pad", output=str(out), sbom_dir=str(mine))) == 1
     assert (mine / "important.txt").read_text() == "do not delete"
     assert sorted(p.name for p in mine.iterdir()) == ["important.txt", "svc_sbom.csv"]
-    # the stale svc_sbom.csv in the user's directory must not be analysed
-    assert "left-pad" not in out.read_text()
+    assert not out.exists()
