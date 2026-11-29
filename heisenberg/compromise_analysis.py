@@ -4,6 +4,8 @@ import csv
 import os
 import sys
 import argparse
+import tempfile
+from dataclasses import dataclass, field
 
 from .config import Settings
 
@@ -17,6 +19,79 @@ from .sbom_utils import (
     iter_selected_sboms,
     cleanup_sbom_dir,
 )
+
+
+@dataclass
+class Investigation:
+    """Structured result of an analyze run: shared by the CLI and MCP."""
+
+    targets: list
+    header: list = field(default_factory=list)
+    matches: list = field(default_factory=list)
+    coverage: dict = field(default_factory=dict)
+    errors: list = field(default_factory=list)
+
+
+def investigate(
+    targets,
+    *,
+    sbom=None,
+    repos=None,
+    org=None,
+    case_sensitive=False,
+    column="package",
+    sbom_dir=None,
+    keep_sboms=False,
+):
+    """Search dependency inventories for investigation targets."""
+    if (sbom is None) == (repos is None):
+        raise ValueError("provide exactly one of: sbom, repos")
+    inv = Investigation(targets=list(targets))
+
+    if sbom is not None:
+        inv.header, rows = run_analyze(
+            sbom, targets, case_sensitive, match_column=column
+        )
+        inv.matches = [{"repo_name": None, **dict(zip(inv.header, r))} for r in rows]
+        inv.coverage = {"mode": "sbom", "sbom": sbom, "complete": True}
+        return inv
+
+    work_dir = sbom_dir or tempfile.mkdtemp(prefix="heisenberg-sbom-")
+    scanned, missing, generated = [], [], False
+    try:
+        write_repos_file(work_dir, repos, _settings.repos_file_name)
+        generated = run_github_sbom_script(work_dir, org, _settings.repos_file_name)
+        if not generated:
+            inv.errors.append("SBOM generation subprocess failed (details on stderr)")
+        for repo in repos:
+            path = os.path.join(work_dir, f"{repo}_sbom.csv")
+            if not os.path.exists(path):
+                missing.append(repo)
+                continue
+            try:
+                header, rows = run_analyze(
+                    path, targets, case_sensitive, match_column=column
+                )
+            except (ValueError, OSError) as e:
+                inv.errors.append(f"{repo}: {e}")
+                missing.append(repo)
+                continue
+            inv.header = inv.header or header
+            scanned.append(repo)
+            inv.matches += [{"repo_name": repo, **dict(zip(header, r))} for r in rows]
+    finally:
+        if not keep_sboms:
+            cleanup_sbom_dir(work_dir)
+
+    inv.coverage = {
+        "mode": "repos",
+        "org": org,
+        "requested": list(repos),
+        "scanned": scanned,
+        "missing_sbom": missing,
+        "complete": bool(generated) and not missing,
+    }
+    return inv
 
 
 def _read_list_file(path):
@@ -148,110 +223,92 @@ def parse_cli():
     return p.parse_args()
 
 
-def _analyze_single(
-    sbom_csv,
-    targets,
-    case_sensitive,
-    writer,
-    wrote_header: list[bool],
-    repo_name: str | None = None,
-):
-    header, rows = run_analyze(sbom_csv, targets, case_sensitive)
-    if repo_name:
-        if not wrote_header[0]:
-            writer.writerow(["repo_name"] + header)
-            wrote_header[0] = True
-        for r in rows:
-            writer.writerow([repo_name] + r)
-    else:
-        if not wrote_header[0]:
-            writer.writerow(header)
-            wrote_header[0] = True
-        writer.writerows(rows)
-
-
-def investigate(sources, targets, case_sensitive=False, match_column="package"):
-    """Yield coverage + real rows from the existing matcher once per source."""
-    for source in sources:
-        if source.get("status") == "error":
-            yield {"coverage": source, "rows": [], "header": []}
-            continue
-        try:
-            header, rows = run_analyze(
-                source["path"], targets, case_sensitive, match_column
-            )
-            yield {
-                "coverage": {**source, "status": "searched", "matches": len(rows)},
-                "header": header,
-                "rows": rows,
-            }
-        except Exception as e:
-            yield {
-                "coverage": {**source, "status": "error", "error": type(e).__name__},
-                "header": [],
-                "rows": [],
-            }
-
-
-def _write_investigation(args, sources, targets):
-    stream = (
-        sys.stdout
-        if args.output == "-"
-        else open(args.output, "w", encoding="utf-8", newline="")
-    )
-    failed, wrote = False, False
-    try:
-        writer = csv.writer(stream)
-        repo_mode = not args.sbom
-        for result in investigate(sources, targets, args.case_sensitive, args.column):
-            if result["coverage"]["status"] == "error":
-                failed = True
-                print(f"[ERROR] {result['coverage']}", file=sys.stderr)
-                continue
-            if not wrote:
-                writer.writerow((["repo_name"] if repo_mode else []) + result["header"])
-                wrote = True
-            for row in result["rows"]:
-                writer.writerow(
-                    ([result["coverage"]["repo"]] if repo_mode else []) + row
-                )
-    finally:
-        if stream is not sys.stdout:
-            stream.close()
-    return 1 if failed else 0
+# def _analyze_single(
+#     sbom_csv,
+#     targets,
+#     case_sensitive,
+#     writer,
+#     wrote_header: list[bool],
+#     repo_name: str | None = None,
+# ):
+#     header, rows = run_analyze(sbom_csv, targets, case_sensitive)
+#     if repo_name:
+#         if not wrote_header[0]:
+#             writer.writerow(["repo_name"] + header)
+#             wrote_header[0] = True
+#         for r in rows:
+#             writer.writerow([repo_name] + r)
+#     else:
+#         if not wrote_header[0]:
+#             writer.writerow(header)
+#             wrote_header[0] = True
+#         writer.writerows(rows)
 
 
 def main(args=None):
-    import tempfile
-    from .github_sbom import generate_sboms
-
     args = args or parse_cli()
     targets = _split_csv_list(args.pkg) if args.pkg else _read_list_file(args.file)
     if not targets:
         print("[ERROR] No package names provided.", file=sys.stderr)
         return 2
-    with tempfile.TemporaryDirectory(prefix="heis-analyze-") as work:
-        if args.sbom:
-            sources = [
-                {"repo": None, "path": args.sbom, "inventory_completeness": "unknown"}
-            ]
-        else:
-            repos = (
-                load_repos_from_file(args.repos_file)
-                if args.all
-                else _split_csv_list(args.repos)
+
+    if getattr(args, "sbom", None):
+        try:
+            inv = investigate(
+                targets,
+                sbom=args.sbom,
+                case_sensitive=args.case_sensitive,
+                column=args.column,
             )
-            if not repos:
-                return 2
-            # Use a fresh owned directory. Never delete an operator's --sbom-dir.
-            if args.sbom_dir:
-                os.makedirs(args.sbom_dir, exist_ok=True)
-            with tempfile.TemporaryDirectory(
-                prefix="scan-", dir=args.sbom_dir or work
-            ) as scan:
-                sources = generate_sboms(args.org, repos, scan)
-                return _write_investigation(args, sources, targets)
-        return _write_investigation(args, sources, targets)
+        except Exception as e:
+            print(f"[ERROR] {e}")
+            return 1
+        header = inv.header
+        rows = [[m.get(c, "") for c in inv.header] for m in inv.matches]
+    else:
+        if args.all:
+            selected_repos = load_repos_from_file(args.repos_file)
+        else:
+            selected_repos = [
+                r.strip() for r in (args.repos or "").split(",") if r.strip()
+            ]
+        if not selected_repos:
+            print("[ERROR] No repositories selected.")
+            return 2
+        inv = investigate(
+            targets,
+            repos=selected_repos,
+            org=args.org,
+            case_sensitive=args.case_sensitive,
+            column=args.column,
+            sbom_dir=args.sbom_dir,
+        )
+        for repo in inv.coverage["missing_sbom"]:
+            print(f"[WARN] SBOM not found for repo '{repo}'")
+        if not inv.coverage["scanned"]:
+            print("[WARN] SBOM generation failed; aborting.")
+            return 1
+        header = ["repo_name"] + inv.header
+        rows = [
+            [m["repo_name"]] + [m.get(c, "") for c in inv.header] for m in inv.matches
+        ]
+
+    try:
+        if args.output == "-":
+            writer = csv.writer(sys.stdout)
+            writer.writerow(header)
+            writer.writerows(rows)
+            print("[INFO] Wrote matches to stdout", file=sys.stderr)
+        else:
+            with open(args.output, "w", encoding="utf-8", newline="") as f:
+                writer = csv.writer(f)
+                writer.writerow(header)
+                writer.writerows(rows)
+            print(f"[INFO] Done. Results saved to {args.output}")
+    except Exception as e:
+        print(f"[ERROR] Failed to write output: {e}")
+        return 1
+    return 0
 
 
 def cli(args=None):
