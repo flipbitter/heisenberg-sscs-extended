@@ -17,7 +17,7 @@ from .sbom_utils import (
     load_repos_from_file,
     run_github_sbom_script,
     iter_selected_sboms,
-    cleanup_sbom_dir,
+    sbom_workspace,
 )
 
 
@@ -41,7 +41,6 @@ def investigate(
     case_sensitive=False,
     column="package",
     sbom_dir=None,
-    keep_sboms=False,
 ):
     """Search dependency inventories for investigation targets."""
     if (sbom is None) == (repos is None):
@@ -56,9 +55,9 @@ def investigate(
         inv.coverage = {"mode": "sbom", "sbom": sbom, "complete": True}
         return inv
 
-    work_dir = sbom_dir or tempfile.mkdtemp(prefix="heisenberg-sbom-")
     scanned, missing, generated = [], [], False
-    try:
+    # Fresh per-run dir; never deletes the user's --sbom-dir.
+    with sbom_workspace(sbom_dir or tempfile.gettempdir()) as work_dir:
         write_repos_file(work_dir, repos, _settings.repos_file_name)
         generated = run_github_sbom_script(work_dir, org, _settings.repos_file_name)
         if not generated:
@@ -79,9 +78,6 @@ def investigate(
             inv.header = inv.header or header
             scanned.append(repo)
             inv.matches += [{"repo_name": repo, **dict(zip(header, r))} for r in rows]
-    finally:
-        if not keep_sboms:
-            cleanup_sbom_dir(work_dir)
 
     inv.coverage = {
         "mode": "repos",
